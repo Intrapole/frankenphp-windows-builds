@@ -1,0 +1,253 @@
+---
+# Build Windows de FrankenPHP avec une version de PHP au choix.
+# Reprend la recette du workflow officiel .github/workflows/windows.yaml de la v1.14.1,
+# sauf que la version de PHP est imposée au lieu de « la dernière publiée ».
+# A placer dans .github/workflows/ d'un dépôt à vous (pas besoin de fork).
+name: FrankenPHP Windows (PHP au choix)
+
+on:
+  # Un push qui modifie ce fichier lance un build avec les valeurs par défaut (v1.14.1 / PHP 8.5)
+  push:
+    branches: [main]
+    paths: [".github/workflows/frankenphp-windows.yaml"]
+  workflow_dispatch:
+    inputs:
+      frankenphp-version:
+        description: "Tag FrankenPHP (ex : v1.14.1)"
+        required: true
+        default: "v1.14.1"
+        type: string
+      php-version:
+        description: "PHP : branche (8.5 = dernière 8.5.x) ou version exacte (8.5.13)"
+        required: true
+        default: "8.5"
+        type: string
+      run-tests:
+        description: "Lancer la suite de tests FrankenPHP (long)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+  GOFLAGS: "-ldflags=-extldflags=-fuse-ld=lld -tags=nobadger,nomysql,nopgx,deprecated_topic,deprecated_claim"
+  PHP_DOWNLOAD_BASE: "https://downloads.php.net/~windows/releases/"
+  CC: clang
+  CXX: clang++
+  REF: ${{ inputs.frankenphp-version || 'v1.14.1' }}
+  PHP_WANTED: ${{ inputs.php-version || '8.5' }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Configure Git
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout FrankenPHP (dépôt officiel, tag demandé)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: php/frankenphp
+          ref: ${{ env.REF }}
+          path: frankenphp
+          persist-credentials: false
+
+      - id: version
+        uses: ./frankenphp/.github/actions/version
+        with:
+          ref: ${{ env.REF }}
+
+      - name: Setup Go
+        uses: ./frankenphp/.github/actions/setup-go
+        with:
+          working-directory: frankenphp
+          cache: "false"
+
+      # Le vcpkg préinstallé sur le runner est en retard : on l'aligne sur la baseline du dépôt
+      - name: Sync Vcpkg With Baseline
+        working-directory: frankenphp
+        run: |
+          $baseline = (Get-Content vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+          git -C $env:VCPKG_INSTALLATION_ROOT fetch --quiet origin $baseline
+          git -C $env:VCPKG_INSTALLATION_ROOT checkout --quiet $baseline
+          & "$env:VCPKG_INSTALLATION_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+
+      - name: Install Vcpkg Libraries
+        working-directory: frankenphp
+        run: "vcpkg install"
+
+      - name: Download Watcher
+        run: |
+          $latestTag = gh release list --repo e-dant/watcher --limit 1 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[0].tagName'
+          Write-Host "Latest Watcher version: $latestTag"
+
+          gh release download $latestTag --repo e-dant/watcher --pattern "*x86_64-pc-windows-msvc.tar" -O watcher.tar
+
+          tar -xf "watcher.tar" -C "$env:GITHUB_WORKSPACE"
+          Rename-Item -Path "$env:GITHUB_WORKSPACE\x86_64-pc-windows-msvc" -NewName "watcher"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # SEULE vraie différence avec le workflow officiel : on filtre sur la version de PHP demandée
+      - name: Download PHP (Thread Safe + devel pack)
+        run: |
+          $wanted = "$env:PHP_WANTED".Trim()
+          if ($wanted -notmatch '^\d+\.\d+(\.\d+)?$') { throw "php-version invalide : '$wanted' (attendu 8.5 ou 8.5.13)" }
+
+          $escaped = [regex]::Escape($wanted)
+          if ($wanted -match '^\d+\.\d+$') { $verPattern = "$escaped\.\d+" } else { $verPattern = $escaped }
+          # TS uniquement (les zips NTS contiennent "-nts-") ; les rebuilds ont un suffixe, ex. php-8.5.12-1-Win32-vs17-x64.zip
+          $pattern = "^php-$verPattern(-\d+)?-Win32-vs\d+-x64\.zip$"
+
+          $base = $null
+          $latestFile = $null
+          # La dernière version de chaque branche est dans releases/, les plus anciennes dans releases/archives/
+          foreach ($candidate in @($env:PHP_DOWNLOAD_BASE, "$($env:PHP_DOWNLOAD_BASE)archives/")) {
+            $links = (Invoke-WebRequest -Uri $candidate).Links.Href |
+              ForEach-Object { $_ -replace '^.*/', '' } |
+              Where-Object { $_ -match $pattern }
+            if ($links) {
+              $latestFile = $links |
+                Sort-Object { if ($_ -match '(\d+\.\d+\.\d+)(?:-(\d+))?-Win32') { [version]"$($matches[1]).$([int]$matches[2])" } } |
+                Select-Object -Last 1
+              $base = $candidate
+              break
+            }
+          }
+          if (-not $latestFile) { throw "Aucun zip PHP TS x64 trouvé pour '$wanted'" }
+
+          if ($latestFile -match '^php-((\d+\.\d+\.\d+)(?:-\d+)?)-Win32-(vs\d+)') { $build = $matches[1]; $version = $matches[2]; $vs = $matches[3] }
+          Write-Host "PHP retenu : $version ($vs) depuis $base"
+
+          "PHP_VERSION=$version" >> $env:GITHUB_ENV
+
+          $phpZip = "php-$build-Win32-$vs-x64.zip"
+          $develZip = "php-devel-pack-$build-Win32-$vs-x64.zip"
+
+          $dirName = "frankenphp-windows-x86_64"
+          "DIR_NAME=$dirName" >> $env:GITHUB_ENV
+
+          Invoke-WebRequest -Uri "$base$phpZip" -OutFile "$env:TEMP\php.zip"
+          Expand-Archive -Path "$env:TEMP\php.zip" -DestinationPath "$env:GITHUB_WORKSPACE\$dirName"
+
+          Invoke-WebRequest -Uri "$base$develZip" -OutFile "$env:TEMP\php-devel.zip"
+          Expand-Archive -Path "$env:TEMP\php-devel.zip" -DestinationPath "$env:GITHUB_WORKSPACE\php-devel"
+
+          # Repris tel quel du workflow officiel : utile seulement pour les packs VS18 (PHP 8.6+),
+          # sans effet sur les packs VS17 (PHP 8.5).
+          $embedLib = "$env:GITHUB_WORKSPACE\$dirName\php8embed.lib"
+          if (Test-Path "C:\Program Files\LLVM\bin\llvm-ar.exe") {
+            $llvmAr = "C:\Program Files\LLVM\bin\llvm-ar.exe"
+          } else {
+            $llvmAr = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\bin\llvm-ar.exe"
+          }
+          $ltcgMembers = & $llvmAr t $embedLib | Where-Object { $_ -match '\\sapi\\cli\\.*\.obj$' }
+          if ($ltcgMembers) { & $llvmAr d $embedLib @ltcgMembers }
+
+      - name: Prepare env
+        run: |
+          $vcpkgRoot = "$env:GITHUB_WORKSPACE\frankenphp\vcpkg_installed\x64-windows"
+          $watcherRoot = "$env:GITHUB_WORKSPACE\watcher"
+          $phpBin = "$env:GITHUB_WORKSPACE\$env:DIR_NAME"
+          $phpDevel = (Get-ChildItem "$env:GITHUB_WORKSPACE\php-devel" -Directory | Select-Object -First 1).FullName
+
+          "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\bin" >> $env:GITHUB_PATH
+          "$vcpkgRoot\bin" >> $env:GITHUB_PATH
+          "$watcherRoot" >> $env:GITHUB_PATH
+          "$phpBin" >> $env:GITHUB_PATH
+
+          "PKG_CONFIG_PATH=$vcpkgRoot\lib\pkgconfig" >> $env:GITHUB_ENV
+          "CGO_CFLAGS=-DFRANKENPHP_VERSION=$env:FRANKENPHP_VERSION -I$vcpkgRoot\include -I$watcherRoot -I$phpDevel\include -I$phpDevel\include\main -I$phpDevel\include\TSRM -I$phpDevel\include\Zend -I$phpDevel\include\ext" >> $env:GITHUB_ENV
+          "CGO_LDFLAGS=-L$vcpkgRoot\lib -lbrotlienc -L$watcherRoot -llibwatcher-c -L$phpBin -L$phpDevel\lib -lphp8ts -lphp8embed" >> $env:GITHUB_ENV
+        env:
+          FRANKENPHP_VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Embed Windows icon and metadata
+        working-directory: frankenphp\caddy\frankenphp
+        run: |
+          go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@latest
+
+          $major = 0; $minor = 0; $patch = 0; $build = 0
+          if ($env:FRANKENPHP_VERSION -match '^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$') {
+            $major = [int]$Matches['major']
+            $minor = [int]$Matches['minor']
+            $patch = [int]$Matches['patch']
+          }
+
+          $json = @{
+            FixedFileInfo = @{
+              FileVersion = @{ Major = $major; Minor = $minor; Patch = $patch; Build = $build }
+              ProductVersion = @{ Major = $major; Minor = $minor; Patch = $patch; Build = $build }
+            }
+            StringFileInfo = @{
+              CompanyName = "FrankenPHP"
+              FileDescription = "The modern PHP app server"
+              FileVersion = $env:FRANKENPHP_VERSION
+              InternalName = "frankenphp"
+              OriginalFilename = "frankenphp.exe"
+              LegalCopyright = "(c) 2022 Kévin Dunglas, MIT License"
+              ProductName = "FrankenPHP"
+              ProductVersion = $env:FRANKENPHP_VERSION
+              Comments = "https://frankenphp.dev/"
+            }
+            VarFileInfo = @{
+              Translation = @{ LangID = 9; CharsetID = 1200 }
+            }
+          } | ConvertTo-Json -Depth 10
+          $json | Set-Content "versioninfo.json"
+
+          goversioninfo -64 -icon ..\..\frankenphp.ico versioninfo.json -o resource.syso
+        env:
+          FRANKENPHP_VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Build FrankenPHP
+        working-directory: frankenphp\caddy\frankenphp
+        run: |
+          $customVersion = "FrankenPHP $env:FRANKENPHP_VERSION PHP $env:PHP_VERSION Caddy"
+          go build -ldflags="-extldflags=-fuse-ld=lld -X 'github.com/caddyserver/caddy/v2.CustomVersion=$customVersion' -X 'github.com/caddyserver/caddy/v2.CustomBinaryName=frankenphp' -X 'github.com/caddyserver/caddy/v2/modules/caddyhttp.ServerHeader=FrankenPHP Caddy'"
+        env:
+          FRANKENPHP_VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Create Directory
+        run: |
+          Copy-Item frankenphp\caddy\frankenphp\frankenphp.exe $env:DIR_NAME
+          Copy-Item watcher\libwatcher-c.dll $env:DIR_NAME
+          Copy-Item frankenphp\vcpkg_installed\x64-windows\bin\brotlienc.dll $env:DIR_NAME
+          Copy-Item frankenphp\vcpkg_installed\x64-windows\bin\brotlidec.dll $env:DIR_NAME
+          Copy-Item frankenphp\vcpkg_installed\x64-windows\bin\brotlicommon.dll $env:DIR_NAME
+          Copy-Item frankenphp\vcpkg_installed\x64-windows\bin\pthreadVC3.dll $env:DIR_NAME
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frankenphp-${{ steps.version.outputs.version }}-php${{ env.PHP_VERSION }}-windows-x86_64
+          path: ${{ env.DIR_NAME }}
+          if-no-files-found: error
+
+      # Après l'upload : si ce test échoue, vous récupérez quand même le zip pour diagnostiquer
+      - name: Smoke test
+        working-directory: ${{ env.DIR_NAME }}
+        run: |
+          .\frankenphp.exe version
+          $embedded = (.\frankenphp.exe php-cli -r "echo PHP_VERSION;" | Out-String).Trim()
+          Write-Host "PHP embarqué : $embedded"
+          if ($embedded -ne $env:PHP_VERSION) { throw "PHP embarqué ($embedded) <> PHP attendu ($env:PHP_VERSION)" }
+
+      - name: Run Tests
+        if: ${{ inputs.run-tests }}
+        working-directory: ${{ github.workspace }}\frankenphp
+        run: |
+          "opcache.enable=0`r`nopcache.enable_cli=0" | Out-File php.ini
+          $env:PHPRC = Get-Location
+
+          go install gotest.tools/gotestsum@latest
+          gotestsum -- -race ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cd caddy
+          gotestsum -- -race ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
