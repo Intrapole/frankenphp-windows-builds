@@ -6,16 +6,16 @@
 name: FrankenPHP Windows (PHP au choix)
 
 on:
-  # Un push qui modifie ce fichier lance un build avec les valeurs par défaut (v1.14.1 / PHP 8.5)
+  # Un push qui modifie ce fichier lance un build avec les valeurs par défaut (latest / PHP 8.5)
   push:
     branches: [main]
     paths: [".github/workflows/frankenphp-windows.yaml"]
   workflow_dispatch:
     inputs:
       frankenphp-version:
-        description: "Tag FrankenPHP (ex : v1.14.1)"
+        description: "FrankenPHP : latest (dernière release) ou tag (ex : v1.14.1)"
         required: true
-        default: "v1.14.1"
+        default: "latest"
         type: string
       php-version:
         description: "PHP : branche (8.5 = dernière 8.5.x) ou version exacte (8.5.13)"
@@ -37,7 +37,7 @@ env:
   PHP_DOWNLOAD_BASE: "https://downloads.php.net/~windows/releases/"
   CC: clang
   CXX: clang++
-  REF: ${{ inputs.frankenphp-version || 'v1.14.1' }}
+  REF_INPUT: ${{ inputs.frankenphp-version || 'latest' }}
   PHP_WANTED: ${{ inputs.php-version || '8.5' }}
 
 jobs:
@@ -49,18 +49,33 @@ jobs:
           git config --global core.autocrlf false
           git config --global core.eol lf
 
+      - name: Resolve FrankenPHP tag
+        id: ref
+        run: |
+          $ref = "$env:REF_INPUT".Trim()
+          if ($ref -eq 'latest') {
+            $ref = gh release view --repo php/frankenphp --json tagName --jq '.tagName'
+            if ($LASTEXITCODE -ne 0 -or -not $ref) { throw "Impossible de déterminer la dernière release de FrankenPHP" }
+          }
+          if ($ref -match '^\d+\.\d+\.\d+$') { $ref = "v$ref" }
+          if ($ref -notmatch '^[A-Za-z0-9._-]+$') { throw "Tag FrankenPHP invalide : '$ref' (attendu latest ou v1.14.1)" }
+          Write-Host "Tag FrankenPHP retenu : $ref"
+          "tag=$ref" >> $env:GITHUB_OUTPUT
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Checkout FrankenPHP (dépôt officiel, tag demandé)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: php/frankenphp
-          ref: ${{ env.REF }}
+          ref: ${{ steps.ref.outputs.tag }}
           path: frankenphp
           persist-credentials: false
 
       - id: version
         uses: ./frankenphp/.github/actions/version
         with:
-          ref: ${{ env.REF }}
+          ref: ${{ steps.ref.outputs.tag }}
 
       - name: Setup Go
         uses: ./frankenphp/.github/actions/setup-go

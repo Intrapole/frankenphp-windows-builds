@@ -10,16 +10,16 @@ imposée au lieu de « la dernière publiée sur downloads.php.net ».
 ## Lancer un build
 
 ```powershell
-gh workflow run frankenphp-windows.yaml -R Intrapole/frankenphp-windows-builds -f frankenphp-version=v1.14.1 -f php-version=8.5
+gh workflow run frankenphp-windows.yaml -R Intrapole/frankenphp-windows-builds -f frankenphp-version=latest -f php-version=8.5
 gh run watch -R Intrapole/frankenphp-windows-builds
 ```
 
-- `frankenphp-version` : tag FrankenPHP (ex. `v1.14.1`)
+- `frankenphp-version` : `latest` (défaut, dernière release de FrankenPHP) ou un tag (ex. `v1.14.1`)
 - `php-version` : `8.5` = dernière 8.5.x publiée, ou version exacte (`8.5.13`)
 - `run-tests` : lance la suite de tests FrankenPHP (long, désactivé par défaut)
 
 Un push qui modifie le fichier du workflow sur `main` lance aussi un build avec les valeurs par défaut
-(v1.14.1 / PHP 8.5).
+(latest / PHP 8.5).
 
 ## Récupérer le résultat
 
