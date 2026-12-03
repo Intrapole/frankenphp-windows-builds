@@ -164,6 +164,23 @@ jobs:
           $ltcgMembers = & $llvmAr t $embedLib | Where-Object { $_ -match '\\sapi\\cli\\.*\.obj$' }
           if ($ltcgMembers) { & $llvmAr d $embedLib @ltcgMembers }
 
+      # FrankenPHP 1.14 définit lui-même le cache TLS de TSRM (_tsrm_ls_cache), car le php8embed.lib
+      # de PHP 8.6 ne le définit plus. Celui de PHP <= 8.5 le définit encore (sapi/embed/php_embed.c) :
+      # sans ce garde-fou, l'édition de liens échoue sur un symbole en double.
+      - name: Patch FrankenPHP for PHP < 8.6
+        working-directory: frankenphp
+        run: |
+          $file = Join-Path (Get-Location) 'frankenphp.c'
+          $src = [IO.File]::ReadAllText($file)
+          $needle = "`nTSRMLS_MAIN_CACHE_DEFINE()`n"
+          if ($src.Contains($needle)) {
+            $src = $src.Replace($needle, "`n#if PHP_VERSION_ID >= 80600`nTSRMLS_MAIN_CACHE_DEFINE()`n#endif`n")
+            [IO.File]::WriteAllText($file, $src)
+            Write-Host "frankenphp.c : TSRMLS_MAIN_CACHE_DEFINE() limité à PHP >= 8.6"
+          } else {
+            Write-Host "frankenphp.c : rien à patcher"
+          }
+
       - name: Prepare env
         run: |
           $vcpkgRoot = "$env:GITHUB_WORKSPACE\frankenphp\vcpkg_installed\x64-windows"
@@ -229,7 +246,10 @@ jobs:
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             # Les logs ne sont lisibles qu'une fois connecté ; les annotations, elles, sont publiques
-            $tail = (Get-Content $log -Tail 80) -join "`n"
+            $lines = Get-Content $log | Where-Object { $_ -notmatch '^go: downloading' -and $_.Trim() }
+            $errors = $lines | Where-Object { $_ -match '(?i)error|undefined|duplicate|unresolved|lld-link' }
+            $tail = ((@($errors) + '----- fin du log -----' + @($lines | Select-Object -Last 15)) -join "`n")
+            if ($tail.Length -gt 3500) { $tail = $tail.Substring($tail.Length - 3500) }
             $msg = $tail.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
             Write-Host "::error title=go build a échoué::$msg"
             exit $code
