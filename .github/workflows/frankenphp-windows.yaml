@@ -1,12 +1,14 @@
 ---
-# Build Windows de FrankenPHP avec une version de PHP au choix.
-# Reprend la recette du workflow officiel .github/workflows/windows.yaml de la v1.14.1,
+# Build Windows de FrankenPHP avec une version de PHP au choix, publié en release GitHub.
+# Reprend la recette du workflow officiel .github/workflows/windows.yaml de FrankenPHP v1.14.1,
 # sauf que la version de PHP est imposée au lieu de « la dernière publiée ».
-# A placer dans .github/workflows/ d'un dépôt à vous (pas besoin de fork).
 name: FrankenPHP Windows (PHP au choix)
 
 on:
-  # Un push qui modifie ce fichier lance un build avec les valeurs par défaut (latest / PHP 8.5)
+  # Toutes les 3 heures : nouvelle release dès qu'une release FrankenPHP ou une version de PHP 8.5.x sort
+  schedule:
+    - cron: "17 */3 * * *"
+  # Un push qui modifie ce fichier fait la même vérification
   push:
     branches: [main]
     paths: [".github/workflows/frankenphp-windows.yaml"]
@@ -28,54 +30,170 @@ on:
         default: false
         type: boolean
 
+# Un seul run à la fois, pour ne jamais créer deux fois la même release
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 env:
-  GOTOOLCHAIN: local
-  GOFLAGS: "-ldflags=-extldflags=-fuse-ld=lld -tags=nobadger,nomysql,nopgx,deprecated_topic,deprecated_claim"
+  # Branche PHP utilisée par les builds automatiques
+  DEFAULT_PHP_BRANCH: "8.5"
   PHP_DOWNLOAD_BASE: "https://downloads.php.net/~windows/releases/"
-  CC: clang
-  CXX: clang++
-  REF_INPUT: ${{ inputs.frankenphp-version || 'latest' }}
-  PHP_WANTED: ${{ inputs.php-version || '8.5' }}
 
 jobs:
+  prepare:
+    name: Vérifier les versions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write # réactivation du workflow, voir « Keep schedule alive »
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      exists: ${{ steps.check.outputs.exists }}
+      latest: ${{ steps.check.outputs.latest }}
+      release: ${{ steps.check.outputs.release }}
+      fp-tag: ${{ steps.ref.outputs.tag }}
+      php-build: ${{ steps.php.outputs.build }}
+      php-version: ${{ steps.php.outputs.version }}
+      php-vs: ${{ steps.php.outputs.vs }}
+      php-base: ${{ steps.php.outputs.base }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      # Sur un dépôt public, GitHub suspend les workflows planifiés après 60 jours sans activité.
+      # Réactiver le workflow via l'API (même s'il est actif) remet ce compteur à zéro.
+      - name: Keep schedule alive
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/frankenphp-windows.yaml/enable"
+
+      - name: Resolve FrankenPHP tag
+        id: ref
+        env:
+          REF_INPUT: ${{ inputs.frankenphp-version }}
+        run: |
+          upstream_latest=$(gh release view --repo php/frankenphp --json tagName --jq .tagName)
+          if [ -z "$upstream_latest" ]; then echo "::error::Impossible de déterminer la dernière release de FrankenPHP"; exit 1; fi
+
+          ref="${REF_INPUT:-latest}"
+          ref="${ref// /}"
+          if [ "$ref" = "latest" ]; then ref="$upstream_latest"; fi
+          if [[ "$ref" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then ref="v$ref"; fi
+          if [[ ! "$ref" =~ ^[A-Za-z0-9._-]+$ ]]; then echo "::error::Tag FrankenPHP invalide : '$ref' (attendu latest ou v1.14.1)"; exit 1; fi
+
+          echo "Tag FrankenPHP retenu : $ref (dernière release officielle : $upstream_latest)"
+          echo "tag=$ref" >> "$GITHUB_OUTPUT"
+          echo "upstream-latest=$upstream_latest" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve PHP version
+        id: php
+        env:
+          PHP_INPUT: ${{ inputs.php-version }}
+        run: |
+          wanted="${PHP_INPUT:-$DEFAULT_PHP_BRANCH}"
+          wanted="${wanted// /}"
+          if [[ ! "$wanted" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then echo "::error::php-version invalide : '$wanted' (attendu 8.5 ou 8.5.13)"; exit 1; fi
+
+          esc="${wanted//./\\.}"
+          if [[ "$wanted" =~ ^[0-9]+\.[0-9]+$ ]]; then verpat="${esc}\.[0-9]+"; else verpat="$esc"; fi
+          # TS uniquement (les zips NTS contiennent "-nts-") ; les rebuilds ont un suffixe, ex. php-8.5.12-1-Win32-vs17-x64.zip
+          pattern="php-${verpat}(-[0-9]+)?-Win32-vs[0-9]+-x64\.zip"
+
+          file=""
+          base=""
+          # La dernière version de chaque branche est dans releases/, les plus anciennes dans releases/archives/
+          for candidate in "$PHP_DOWNLOAD_BASE" "${PHP_DOWNLOAD_BASE}archives/"; do
+            files=$(curl -fsSL "$candidate" | grep -oE "$pattern" | sort -u || true)
+            if [ -n "$files" ]; then
+              # Clé de tri x.y.z.build (build = 0 sans suffixe) pour préférer les rebuilds
+              file=$(for f in $files; do
+                key=$(echo "$f" | sed -E 's/^php-([0-9]+\.[0-9]+\.[0-9]+)(-([0-9]+))?-Win32.*/\1.\3/; s/\.$/.0/')
+                echo "$key $f"
+              done | sort -V | tail -n1 | cut -d' ' -f2)
+              base="$candidate"
+              break
+            fi
+          done
+          if [ -z "$file" ]; then echo "::error::Aucun zip PHP TS x64 trouvé pour '$wanted'"; exit 1; fi
+
+          build="${file#php-}"; build="${build%%-Win32*}"
+          version="${build%%-*}"
+          vs=$(echo "$file" | sed -E 's/.*-Win32-(vs[0-9]+)-x64\.zip$/\1/')
+
+          echo "PHP retenu : $version ($vs) -> $base$file"
+          {
+            echo "wanted=$wanted"
+            echo "build=$build"
+            echo "version=$version"
+            echo "vs=$vs"
+            echo "base=$base"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check existing release
+        id: check
+        env:
+          FP_TAG: ${{ steps.ref.outputs.tag }}
+          UPSTREAM_LATEST: ${{ steps.ref.outputs.upstream-latest }}
+          PHP_WANTED: ${{ steps.php.outputs.wanted }}
+          PHP_VERSION: ${{ steps.php.outputs.version }}
+        run: |
+          release="${FP_TAG}-php${PHP_VERSION}"
+          if gh release view "$release" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then exists=true; else exists=false; fi
+          # Un lancement manuel construit toujours ; les autres seulement si la release manque
+          if [ "$exists" = "false" ] || [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then build=true; else build=false; fi
+          # « Latest » seulement pour la dernière FrankenPHP avec la branche PHP par défaut
+          if [ "$FP_TAG" = "$UPSTREAM_LATEST" ] && [ "$PHP_WANTED" = "$DEFAULT_PHP_BRANCH" ]; then latest=true; else latest=false; fi
+
+          echo "Release $release : existe=$exists, build=$build, latest=$latest"
+          {
+            echo "release=$release"
+            echo "exists=$exists"
+            echo "build=$build"
+            echo "latest=$latest"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$build" = "false" ]; then
+            echo "Rien à faire : la release \`$release\` existe déjà." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   build:
+    name: Build Windows
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
     runs-on: windows-latest
+    permissions:
+      contents: write # création de la release
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: "-ldflags=-extldflags=-fuse-ld=lld -tags=nobadger,nomysql,nopgx,deprecated_topic,deprecated_claim"
+      CC: clang
+      CXX: clang++
+      FP_TAG: ${{ needs.prepare.outputs.fp-tag }}
+      PHP_BUILD: ${{ needs.prepare.outputs.php-build }}
+      PHP_VERSION: ${{ needs.prepare.outputs.php-version }}
+      PHP_VS: ${{ needs.prepare.outputs.php-vs }}
+      PHP_BASE: ${{ needs.prepare.outputs.php-base }}
+      DIR_NAME: frankenphp-windows-x86_64
     steps:
       - name: Configure Git
         run: |
           git config --global core.autocrlf false
           git config --global core.eol lf
 
-      - name: Resolve FrankenPHP tag
-        id: ref
-        run: |
-          $ref = "$env:REF_INPUT".Trim()
-          if ($ref -eq 'latest') {
-            $ref = gh release view --repo php/frankenphp --json tagName --jq '.tagName'
-            if ($LASTEXITCODE -ne 0 -or -not $ref) { throw "Impossible de déterminer la dernière release de FrankenPHP" }
-          }
-          if ($ref -match '^\d+\.\d+\.\d+$') { $ref = "v$ref" }
-          if ($ref -notmatch '^[A-Za-z0-9._-]+$') { throw "Tag FrankenPHP invalide : '$ref' (attendu latest ou v1.14.1)" }
-          Write-Host "Tag FrankenPHP retenu : $ref"
-          "tag=$ref" >> $env:GITHUB_OUTPUT
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Checkout FrankenPHP (dépôt officiel, tag demandé)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: php/frankenphp
-          ref: ${{ steps.ref.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.fp-tag }}
           path: frankenphp
           persist-credentials: false
 
       - id: version
         uses: ./frankenphp/.github/actions/version
         with:
-          ref: ${{ steps.ref.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.fp-tag }}
 
       - name: Setup Go
         uses: ./frankenphp/.github/actions/setup-go
@@ -108,54 +226,21 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # SEULE vraie différence avec le workflow officiel : on filtre sur la version de PHP demandée
       - name: Download PHP (Thread Safe + devel pack)
         run: |
-          $wanted = "$env:PHP_WANTED".Trim()
-          if ($wanted -notmatch '^\d+\.\d+(\.\d+)?$') { throw "php-version invalide : '$wanted' (attendu 8.5 ou 8.5.13)" }
+          $phpZip = "php-$env:PHP_BUILD-Win32-$env:PHP_VS-x64.zip"
+          $develZip = "php-devel-pack-$env:PHP_BUILD-Win32-$env:PHP_VS-x64.zip"
+          Write-Host "PHP $env:PHP_VERSION : $env:PHP_BASE$phpZip"
 
-          $escaped = [regex]::Escape($wanted)
-          if ($wanted -match '^\d+\.\d+$') { $verPattern = "$escaped\.\d+" } else { $verPattern = $escaped }
-          # TS uniquement (les zips NTS contiennent "-nts-") ; les rebuilds ont un suffixe, ex. php-8.5.12-1-Win32-vs17-x64.zip
-          $pattern = "^php-$verPattern(-\d+)?-Win32-vs\d+-x64\.zip$"
+          Invoke-WebRequest -Uri "$env:PHP_BASE$phpZip" -OutFile "$env:TEMP\php.zip"
+          Expand-Archive -Path "$env:TEMP\php.zip" -DestinationPath "$env:GITHUB_WORKSPACE\$env:DIR_NAME"
 
-          $base = $null
-          $latestFile = $null
-          # La dernière version de chaque branche est dans releases/, les plus anciennes dans releases/archives/
-          foreach ($candidate in @($env:PHP_DOWNLOAD_BASE, "$($env:PHP_DOWNLOAD_BASE)archives/")) {
-            $links = (Invoke-WebRequest -Uri $candidate).Links.Href |
-              ForEach-Object { $_ -replace '^.*/', '' } |
-              Where-Object { $_ -match $pattern }
-            if ($links) {
-              $latestFile = $links |
-                Sort-Object { if ($_ -match '(\d+\.\d+\.\d+)(?:-(\d+))?-Win32') { [version]"$($matches[1]).$([int]$matches[2])" } } |
-                Select-Object -Last 1
-              $base = $candidate
-              break
-            }
-          }
-          if (-not $latestFile) { throw "Aucun zip PHP TS x64 trouvé pour '$wanted'" }
-
-          if ($latestFile -match '^php-((\d+\.\d+\.\d+)(?:-\d+)?)-Win32-(vs\d+)') { $build = $matches[1]; $version = $matches[2]; $vs = $matches[3] }
-          Write-Host "PHP retenu : $version ($vs) depuis $base"
-
-          "PHP_VERSION=$version" >> $env:GITHUB_ENV
-
-          $phpZip = "php-$build-Win32-$vs-x64.zip"
-          $develZip = "php-devel-pack-$build-Win32-$vs-x64.zip"
-
-          $dirName = "frankenphp-windows-x86_64"
-          "DIR_NAME=$dirName" >> $env:GITHUB_ENV
-
-          Invoke-WebRequest -Uri "$base$phpZip" -OutFile "$env:TEMP\php.zip"
-          Expand-Archive -Path "$env:TEMP\php.zip" -DestinationPath "$env:GITHUB_WORKSPACE\$dirName"
-
-          Invoke-WebRequest -Uri "$base$develZip" -OutFile "$env:TEMP\php-devel.zip"
+          Invoke-WebRequest -Uri "$env:PHP_BASE$develZip" -OutFile "$env:TEMP\php-devel.zip"
           Expand-Archive -Path "$env:TEMP\php-devel.zip" -DestinationPath "$env:GITHUB_WORKSPACE\php-devel"
 
           # Repris tel quel du workflow officiel : utile seulement pour les packs VS18 (PHP 8.6+),
           # sans effet sur les packs VS17 (PHP 8.5).
-          $embedLib = "$env:GITHUB_WORKSPACE\$dirName\php8embed.lib"
+          $embedLib = "$env:GITHUB_WORKSPACE\$env:DIR_NAME\php8embed.lib"
           if (Test-Path "C:\Program Files\LLVM\bin\llvm-ar.exe") {
             $llvmAr = "C:\Program Files\LLVM\bin\llvm-ar.exe"
           } else {
@@ -273,7 +358,6 @@ jobs:
           path: ${{ env.DIR_NAME }}
           if-no-files-found: error
 
-      # Après l'upload : si ce test échoue, vous récupérez quand même le zip pour diagnostiquer
       - name: Smoke test
         working-directory: ${{ env.DIR_NAME }}
         run: |
@@ -295,3 +379,32 @@ jobs:
           cd caddy
           gotestsum -- -race ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Une release publiée n'est jamais écrasée : un relancement manuel ne fait alors qu'un artefact
+      - name: Publish release
+        if: needs.prepare.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE: ${{ needs.prepare.outputs.release }}
+          IS_LATEST: ${{ needs.prepare.outputs.latest }}
+          FRANKENPHP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $zip = "frankenphp-$env:FRANKENPHP_VERSION-php$env:PHP_VERSION-windows-x86_64.zip"
+          Compress-Archive -Path "$env:DIR_NAME\*" -DestinationPath $zip
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$sha  $zip" | Out-File "$zip.sha256" -Encoding ascii -NoNewline
+
+          $runUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          $notes = @(
+            "Build Windows x64 de [FrankenPHP $env:FP_TAG](https://github.com/php/frankenphp/releases/tag/$env:FP_TAG) avec **PHP $env:PHP_VERSION** (Thread Safe, $env:PHP_VS), à la place de la version de PHP du build officiel.",
+            "",
+            "- Contenu : PHP $env:PHP_VERSION complet (avec ``ext\``), ``frankenphp.exe``, ``libwatcher-c.dll``, les DLL brotli et ``pthreadVC3.dll``",
+            "- SHA-256 du zip : ``$sha``",
+            "- Construit par [ce run]($runUrl)"
+          ) -join "`n"
+          $notes | Out-File notes.md -Encoding utf8
+
+          gh release create $env:RELEASE $zip "$zip.sha256" --repo $env:GITHUB_REPOSITORY `
+            --title "FrankenPHP $env:FRANKENPHP_VERSION + PHP $env:PHP_VERSION (Windows x64)" `
+            --notes-file notes.md --latest=$env:IS_LATEST
+          Write-Host "Release publiée : $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/tag/$env:RELEASE"
