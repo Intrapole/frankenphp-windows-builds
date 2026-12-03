@@ -1,17 +1,34 @@
 # frankenphp-windows-builds
 
 Builds Windows de [FrankenPHP](https://github.com/php/frankenphp) avec une version de PHP au choix
-(par exemple FrankenPHP v1.14.1 + PHP 8.5, alors que le build officiel de la 1.14 embarque PHP 8.6).
+(par exemple FrankenPHP v1.14.1 + PHP 8.5, alors que le build officiel de la 1.14 embarque PHP 8.6),
+et l'extension [phpredis](https://github.com/phpredis/phpredis) correspondant à cette version de PHP.
 
-**Les binaires sont dans les [releases](https://github.com/Intrapole/frankenphp-windows-builds/releases)**, une par couple FrankenPHP / PHP,
-par exemple `v1.14.1-php8.5.13` : un zip prêt à l'emploi et son empreinte SHA-256.
+**Les binaires sont dans les [releases](https://github.com/Intrapole/frankenphp-windows-builds/releases)**, une par combinaison
+FrankenPHP / PHP / phpredis, par exemple `v1.14.1-php8.5.13-redis6.3.0` : un zip prêt à l'emploi et son empreinte SHA-256.
+
+## Extension redis
+
+Le zip contient `ext\php_redis.dll`, la DLL Windows officielle de phpredis (PECL) compilée pour la
+version mineure de PHP du build (8.5, Thread Safe, x64). Elle ne dépend que de `php8ts.dll` (ni igbinary,
+ni msgpack). Elle n'est pas activée par défaut ; dans le `php.ini` :
+
+```ini
+extension_dir = "C:\chemin\vers\frankenphp\ext"
+extension = redis
+```
+
+Le build vérifie qu'elle se charge bien dans `frankenphp.exe`. S'il n'existe aucune version stable de
+phpredis pour la version de PHP demandée (c'est le cas de PHP 8.6 pour l'instant), le build se fait sans
+redis, avec un avertissement.
 
 ## Builds automatiques
 
-Toutes les 3 heures, le workflow regarde la dernière release de FrankenPHP et la dernière version de
-PHP 8.5.x publiée pour Windows. Si la release correspondante n'existe pas encore ici, il la construit
-et la publie. Une nouvelle version de FrankenPHP **ou** un correctif de PHP 8.5 donne donc une nouvelle
-release, en général dans les 3 heures. Une release publiée n'est jamais écrasée.
+Toutes les 3 heures, le workflow regarde la dernière release de FrankenPHP, la dernière version de
+PHP 8.5.x publiée pour Windows et la dernière version stable de phpredis pour PHP 8.5. Si la release
+correspondante n'existe pas encore ici, il la construit et la publie. Une nouvelle version de FrankenPHP,
+de PHP 8.5 **ou** de phpredis donne donc une nouvelle release, en général dans les 3 heures. Une release
+publiée n'est jamais écrasée.
 
 La branche PHP des builds automatiques se règle avec `DEFAULT_PHP_BRANCH` en tête du workflow.
 
@@ -24,6 +41,8 @@ gh run watch -R Intrapole/frankenphp-windows-builds
 
 - `frankenphp-version` : `latest` (défaut, dernière release de FrankenPHP) ou un tag (ex. `v1.14.1`)
 - `php-version` : `8.5` = dernière 8.5.x publiée, ou version exacte (`8.5.13`)
+- `redis-version` : `latest` (défaut, dernière stable publiée pour ce PHP), `none` (sans redis) ou une
+  version (`6.3.0`, `6.4.0RC2`)
 - `run-tests` : lance la suite de tests FrankenPHP (long, désactivé par défaut)
 
 Un lancement manuel construit toujours. Il publie une release si elle n'existe pas encore ; sinon le
@@ -38,7 +57,7 @@ Seule la dernière FrankenPHP avec la branche PHP par défaut est marquée « La
 ## Différences avec le build officiel
 
 Le workflow `.github/workflows/frankenphp-windows.yaml` reprend la recette du workflow officiel
-`windows.yaml` de FrankenPHP v1.14.1, avec deux différences :
+`windows.yaml` de FrankenPHP v1.14.1, avec ces différences (en plus de l'extension redis) :
 
 - la version de PHP (Thread Safe, x64) est imposée au lieu de « la dernière publiée sur downloads.php.net » ;
 - pour PHP < 8.6, `frankenphp.c` est patché à la volée : FrankenPHP 1.14 définit lui-même le cache TLS
