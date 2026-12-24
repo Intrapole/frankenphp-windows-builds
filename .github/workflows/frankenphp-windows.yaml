@@ -50,6 +50,9 @@ env:
   PHP_DOWNLOAD_BASE: "https://downloads.php.net/~windows/releases/"
   # DLL Windows officielles des extensions PECL, une par version mineure de PHP / TS / compilateur
   REDIS_DOWNLOAD_BASE: "https://downloads.php.net/~windows/pecl/releases/redis/"
+  CARAPHPACE_API: "https://caraphpace.dev/api/releases"
+  # Texte exigé par l'éditeur partout où le loader est diffusé : notes de release et zip
+  LOADER_LICENCE: "EventSoft inclut le loader CaraPHPace (php_caraphpace.dll), propriété de Dunglas Services SAS. Vous pouvez l'utiliser et le copier uniquement dans la mesure nécessaire à l'exécution d'EventSoft, y compris sur vos miroirs internes. Vous ne pouvez ni le redistribuer, ni le modifier, ni en faire l'ingénierie inverse, sauf dans les cas expressément autorisés par la loi."
 
 jobs:
   prepare:
@@ -70,6 +73,8 @@ jobs:
       php-base: ${{ steps.php.outputs.base }}
       redis-version: ${{ steps.redis.outputs.version }}
       redis-url: ${{ steps.redis.outputs.url }}
+      loader-version: ${{ steps.loader.outputs.version }}
+      loader-sha256: ${{ steps.loader.outputs.sha256 }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
@@ -191,6 +196,40 @@ jobs:
           fi
           { echo "version=$version"; echo "url=$url"; } >> "$GITHUB_OUTPUT"
 
+      # Loader Caraphpace : exécute les releases encodées d'EventSoft, une DLL par patch exact de PHP.
+      # Toujours lié à notre application (paramètre app, depuis la 0.5.0) : un loader du compte ouvrirait toutes les nôtres.
+      - name: Resolve Caraphpace loader
+        id: loader
+        env:
+          CARAPHPACE_TOKEN: ${{ secrets.CARAPHPACE_TOKEN }}
+          CARAPHPACE_APP_ID: ${{ secrets.CARAPHPACE_APP_ID }}
+          PHP_VERSION: ${{ steps.php.outputs.version }}
+        run: |
+          if [ -z "$CARAPHPACE_TOKEN" ]; then
+            echo "Loader Caraphpace : désactivé (secret CARAPHPACE_TOKEN absent)"
+            exit 0
+          fi
+          if [ -z "$CARAPHPACE_APP_ID" ]; then echo "::error::Secret CARAPHPACE_APP_ID absent : le loader doit être lié à EventSoft"; exit 1; fi
+
+          api() { curl -fsSL -H "Authorization: Bearer $CARAPHPACE_TOKEN" "$CARAPHPACE_API$1"; }
+          releases=$(api "")
+          candidates=$(grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' <<< "$releases" | grep -vE '^v0\.[0-4]\.' | sort -uVr | sed -n '1,5p' || true)
+          if [ -z "$candidates" ]; then echo "::error::Aucune version de Caraphpace à partir de la 0.5.0 dans $CARAPHPACE_API"; exit 1; fi
+
+          file="caraphpace-php${PHP_VERSION}-windows-amd64-zts.zip"
+          for v in $candidates; do
+            sums=$(api "/$v/SHA256SUMS")
+            if grep -qE "[ */]${file}\$" <<< "$sums"; then
+              # SHA256SUMS porte sur les loaders du compte, pas sur ceux liés à une application
+              sha256=$(api "/$v/$file.sha256?app=$CARAPHPACE_APP_ID" | cut -d' ' -f1)
+              if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then echo "::error::Empreinte de $file inattendue pour Caraphpace $v"; exit 1; fi
+              echo "Loader Caraphpace retenu : $v"
+              { echo "version=$v"; echo "sha256=$sha256"; } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::warning::Aucun loader Caraphpace publié pour PHP $PHP_VERSION TS x64 : build sans loader, à ne pas installer chez un client en release encodée"
+
       - name: Check existing release
         id: check
         env:
@@ -199,9 +238,11 @@ jobs:
           PHP_WANTED: ${{ steps.php.outputs.wanted }}
           PHP_VERSION: ${{ steps.php.outputs.version }}
           REDIS_VERSION: ${{ steps.redis.outputs.version }}
+          LOADER_VERSION: ${{ steps.loader.outputs.version }}
         run: |
           release="${FP_TAG}-php${PHP_VERSION}"
           if [ -n "$REDIS_VERSION" ]; then release="${release}-redis${REDIS_VERSION,,}"; fi
+          if [ -n "$LOADER_VERSION" ]; then release="${release}-caraphpace${LOADER_VERSION#v}"; fi
           if gh release view "$release" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then exists=true; else exists=false; fi
           # Un lancement manuel construit toujours ; les autres seulement si la release manque
           if [ "$exists" = "false" ] || [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then build=true; else build=false; fi
@@ -238,6 +279,8 @@ jobs:
       PHP_BASE: ${{ needs.prepare.outputs.php-base }}
       REDIS_VERSION: ${{ needs.prepare.outputs.redis-version }}
       REDIS_URL: ${{ needs.prepare.outputs.redis-url }}
+      LOADER_VERSION: ${{ needs.prepare.outputs.loader-version }}
+      LOADER_SHA256: ${{ needs.prepare.outputs.loader-sha256 }}
       DIR_NAME: frankenphp-windows-x86_64
     steps:
       - name: Configure Git
@@ -325,6 +368,24 @@ jobs:
           if (Test-Path "$env:TEMP\php_redis\liblzf\LICENSE") {
             Copy-Item "$env:TEMP\php_redis\liblzf\LICENSE" "$env:DIR_NAME\ext\php_redis-liblzf-LICENSE.txt"
           }
+
+      - name: Download Caraphpace loader
+        if: env.LOADER_VERSION != ''
+        env:
+          CARAPHPACE_TOKEN: ${{ secrets.CARAPHPACE_TOKEN }}
+          CARAPHPACE_APP_ID: ${{ secrets.CARAPHPACE_APP_ID }}
+        run: |
+          $file = "caraphpace-php$env:PHP_VERSION-windows-amd64-zts.zip"
+          Write-Host "Loader Caraphpace $env:LOADER_VERSION : $file"
+          curl.exe -fsSL -H "Authorization: Bearer $env:CARAPHPACE_TOKEN" -o "$env:TEMP\caraphpace.zip" "$env:CARAPHPACE_API/$env:LOADER_VERSION/${file}?app=$env:CARAPHPACE_APP_ID"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash "$env:TEMP\caraphpace.zip" -Algorithm SHA256).Hash -ne $env:LOADER_SHA256) { throw "Empreinte SHA-256 de $file inattendue" }
+          Expand-Archive -Path "$env:TEMP\caraphpace.zip" -DestinationPath "$env:TEMP\caraphpace"
+          $files = Get-ChildItem "$env:TEMP\caraphpace" -Recurse -File
+          Copy-Item ($files | Where-Object Name -eq 'php_caraphpace.dll' | Select-Object -First 1).FullName "$env:DIR_NAME\ext\"
+          # Conditions Caraphpace §3.2 : joindre les notices tierces fournies, et la licence du loader
+          $files | Where-Object Name -match 'licen[cs]e|notice|copying' | ForEach-Object { Copy-Item $_.FullName "$env:DIR_NAME\ext\php_caraphpace-$($_.Name)" }
+          $env:LOADER_LICENCE | Out-File "$env:DIR_NAME\ext\php_caraphpace-LICENCE-EventSoft.txt" -Encoding utf8
 
       # FrankenPHP 1.14 définit lui-même le cache TLS de TSRM (_tsrm_ls_cache), car le php8embed.lib
       # de PHP 8.6 ne le définit plus. Celui de PHP <= 8.5 le définit encore (sapi/embed/php_embed.c) :
@@ -454,6 +515,16 @@ jobs:
             if ($redis -ne $env:REDIS_VERSION) { throw "phpredis chargé ($redis) <> phpredis attendu ($env:REDIS_VERSION)" }
           }
 
+          if ($env:LOADER_VERSION) {
+            $iniDir = Join-Path $env:RUNNER_TEMP 'smoke-ini-loader'
+            New-Item -ItemType Directory -Force $iniDir | Out-Null
+            "extension_dir=`"$((Get-Location).Path)\ext`"`r`nextension=caraphpace" | Out-File (Join-Path $iniDir 'php.ini') -Encoding ascii
+            $env:PHPRC = $iniDir
+            $loader = (.\frankenphp.exe php-cli -r "echo phpversion('caraphpace');" | Out-String).Trim()
+            Write-Host "Loader Caraphpace chargé : $loader"
+            if ("v$loader" -ne $env:LOADER_VERSION) { throw "Loader chargé ($loader) <> loader attendu ($env:LOADER_VERSION)" }
+          }
+
       - name: Run Tests
         if: ${{ inputs.run-tests }}
         working-directory: ${{ github.workspace }}\frankenphp
@@ -490,11 +561,18 @@ jobs:
           } else {
             $redisLine = "- Extension redis : non incluse (aucune DLL phpredis publiée pour PHP $env:PHP_VERSION TS $env:PHP_VS x64 au moment du build)"
           }
+          if ($env:LOADER_VERSION) {
+            $title += " + loader Caraphpace $env:LOADER_VERSION"
+            $loaderLine = "- Loader Caraphpace $env:LOADER_VERSION pour PHP $env:PHP_VERSION exactement, dans ``ext\php_caraphpace.dll``, à activer avec ``extension=caraphpace`` dans le php.ini. $env:LOADER_LICENCE"
+          } else {
+            $loaderLine = "- Loader Caraphpace : non inclus"
+          }
           $notes = @(
             "Build Windows x64 de [FrankenPHP $env:FP_TAG](https://github.com/php/frankenphp/releases/tag/$env:FP_TAG) avec **PHP $env:PHP_VERSION** (Thread Safe, $env:PHP_VS), à la place de la version de PHP du build officiel.",
             "",
             "- Contenu : PHP $env:PHP_VERSION complet (avec ``ext\``), ``frankenphp.exe``, ``libwatcher-c.dll``, les DLL brotli et ``pthreadVC3.dll``",
             $redisLine,
+            $loaderLine,
             "- SHA-256 du zip : ``$sha``",
             "- Construit par [ce run]($runUrl)"
           ) -join "`n"

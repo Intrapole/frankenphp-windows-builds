@@ -22,6 +22,24 @@ Le build vérifie qu'elle se charge bien dans `frankenphp.exe`. S'il n'existe au
 phpredis pour la version de PHP demandée (c'est le cas de PHP 8.6 pour l'instant), le build se fait sans
 redis, avec un avertissement.
 
+## Loader Caraphpace
+
+Les releases encodées d'EventSoft ont besoin de `ext\php_caraphpace.dll`, publié pour un **patch exact** de PHP.
+Le build l'inclut quand ces deux secrets existent, et se fait sans sinon :
+
+- `CARAPHPACE_TOKEN` : jeton d'accès du compte Caraphpace. À créer une fois l'abonnement payant actif : l'éditeur
+  n'autorise pas la diffusion du loader pendant l'essai gratuit ;
+- `CARAPHPACE_APP_ID` : champ `app_id` de `caraphpace.json`. Le loader est lié à cette application et n'en ouvre pas
+  d'autre. Il ne lit que les fichiers encodés avec Caraphpace 0.5.0 ou plus récent.
+
+Quand il est inclus, le nom de la release se termine par `-caraphpace<version>`. Il se copie toujours avec le PHP du
+même build, et s'active avec `extension = caraphpace` dans le `php.ini`.
+
+> EventSoft inclut le loader CaraPHPace (`php_caraphpace.dll`), propriété de Dunglas Services SAS. Vous pouvez
+> l'utiliser et le copier uniquement dans la mesure nécessaire à l'exécution d'EventSoft, y compris sur vos miroirs
+> internes. Vous ne pouvez ni le redistribuer, ni le modifier, ni en faire l'ingénierie inverse, sauf dans les cas
+> expressément autorisés par la loi.
+
 ## Builds automatiques
 
 Toutes les 3 heures, le workflow regarde la dernière release de FrankenPHP, la dernière version de
